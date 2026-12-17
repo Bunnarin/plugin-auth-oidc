@@ -85,9 +85,9 @@ export class OIDCAuth extends BaseAuth {
     if (!res.ok) {
       throw new Error(`GET ${url} failed with HTTP ${res.status}`);
     }
-    const bytes = Buffer.from(await res.arrayBuffer());
+    const bytes = new Uint8Array(await res.arrayBuffer());
     const isGzip = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
-    return JSON.parse((isGzip ? zlib.gunzipSync(bytes) : bytes).toString('utf-8'));
+    return JSON.parse(new TextDecoder().decode(isGzip ? new Uint8Array(zlib.gunzipSync(bytes)) : bytes));
   }
 
   /**
@@ -112,7 +112,11 @@ export class OIDCAuth extends BaseAuth {
       throw new Error(`unsupported id_token alg: ${header.alg}`);
     }
 
-    const { keys = [] } = await this.fetchJson(client.issuer.metadata.jwks_uri);
+    const { jwks_uri } = client.issuer.metadata;
+    if (!jwks_uri) {
+      throw new Error('issuer has no jwks_uri to verify the id_token with');
+    }
+    const { keys = [] } = await this.fetchJson(jwks_uri);
     const jwk = keys.find(
       (k: any) =>
         (header.kid ? k.kid === header.kid : true) && (!k.use || k.use === 'sig') && (!k.alg || k.alg === header.alg),
@@ -123,9 +127,10 @@ export class OIDCAuth extends BaseAuth {
 
     const valid = crypto.verify(
       verifyOptions.digest,
-      Buffer.from(`${headerB64}.${payloadB64}`),
+      // Uint8Array copies: newer @types/node no longer accepts Buffer where Uint8Array<ArrayBuffer> is expected
+      new TextEncoder().encode(`${headerB64}.${payloadB64}`),
       { key: crypto.createPublicKey({ key: jwk, format: 'jwk' }), ...verifyOptions.keyOptions },
-      Buffer.from(signatureB64, 'base64url'),
+      new Uint8Array(Buffer.from(signatureB64, 'base64url')),
     );
     if (!valid) {
       throw new Error('id_token signature is invalid');
