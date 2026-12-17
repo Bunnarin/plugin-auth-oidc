@@ -2,6 +2,22 @@ import { AuthConfig, BaseAuth } from '@nocobase/auth';
 import { Issuer, BaseClient } from 'openid-client';
 import { cookieName } from '../constants';
 import * as zlib from 'zlib';
+import * as crypto from 'crypto';
+
+// JWS alg -> node:crypto verify parameters. ES* signatures are raw r||s (ieee-p1363), not DER.
+const JWS_ALGORITHMS: Record<string, { digest: string | null; keyOptions?: Partial<crypto.VerifyKeyObjectInput> }> = {
+  RS256: { digest: 'sha256' },
+  RS384: { digest: 'sha384' },
+  RS512: { digest: 'sha512' },
+  PS256: { digest: 'sha256', keyOptions: { padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: 32 } },
+  PS384: { digest: 'sha384', keyOptions: { padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: 48 } },
+  PS512: { digest: 'sha512', keyOptions: { padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: 64 } },
+  ES256: { digest: 'sha256', keyOptions: { dsaEncoding: 'ieee-p1363' } },
+  ES256K: { digest: 'sha256', keyOptions: { dsaEncoding: 'ieee-p1363' } },
+  ES384: { digest: 'sha384', keyOptions: { dsaEncoding: 'ieee-p1363' } },
+  ES512: { digest: 'sha512', keyOptions: { dsaEncoding: 'ieee-p1363' } },
+  EdDSA: { digest: null },
+};
 
 export class OIDCAuth extends BaseAuth {
   constructor(config: AuthConfig) {
@@ -59,26 +75,89 @@ export class OIDCAuth extends BaseAuth {
     return userInfo;
   }
 
+  /**
+   * Telegram's edge serves some responses gzip-encoded even when the client doesn't ask for it, and openid-client 5 never
+   * decompresses, so its JSON.parse fails with `Unexpected token '\x1f', "\x1f�..." is not valid JSON`. fetch() decodes
+   * Content-Encoding itself; the magic-byte check covers gzip sent without that header.
+   */
+  async fetchJson(url: string) {
+    const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!res.ok) {
+      throw new Error(`GET ${url} failed with HTTP ${res.status}`);
+    }
+    const bytes = Buffer.from(await res.arrayBuffer());
+    const isGzip = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+    return JSON.parse((isGzip ? zlib.gunzipSync(bytes) : bytes).toString('utf-8'));
+  }
+
+  /**
+   * Verifies the id_token's signature, iss, aud and exp: what client.callback() checked before. We don't let
+   * openid-client do it because its JWKS fetch breaks on Telegram's gzip responses (see fetchJson).
+   */
+  async verifyIdToken(client: BaseClient, idToken: string) {
+    const { clientId, idTokenSignedResponseAlg } = this.getOptions();
+    const expectedAlg = idTokenSignedResponseAlg || 'RS256';
+    const [headerB64, payloadB64, signatureB64] = idToken.split('.');
+    if (!signatureB64) {
+      throw new Error('id_token is not a signed JWT');
+    }
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf-8'));
+    const claims = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8'));
+
+    if (header.alg !== expectedAlg) {
+      throw new Error(`unexpected id_token alg: expected ${expectedAlg}, got ${header.alg}`);
+    }
+    const verifyOptions = JWS_ALGORITHMS[header.alg];
+    if (!verifyOptions) {
+      throw new Error(`unsupported id_token alg: ${header.alg}`);
+    }
+
+    const { keys = [] } = await this.fetchJson(client.issuer.metadata.jwks_uri);
+    const jwk = keys.find(
+      (k: any) =>
+        (header.kid ? k.kid === header.kid : true) && (!k.use || k.use === 'sig') && (!k.alg || k.alg === header.alg),
+    );
+    if (!jwk) {
+      throw new Error(`no key in jwks_uri matches id_token kid ${header.kid}`);
+    }
+
+    const valid = crypto.verify(
+      verifyOptions.digest,
+      Buffer.from(`${headerB64}.${payloadB64}`),
+      { key: crypto.createPublicKey({ key: jwk, format: 'jwk' }), ...verifyOptions.keyOptions },
+      Buffer.from(signatureB64, 'base64url'),
+    );
+    if (!valid) {
+      throw new Error('id_token signature is invalid');
+    }
+
+    const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+    const now = Math.floor(Date.now() / 1000);
+    const clockTolerance = 60;
+    if (claims.iss !== client.issuer.metadata.issuer) {
+      throw new Error(`id_token iss mismatch: expected ${client.issuer.metadata.issuer}, got ${claims.iss}`);
+    }
+    if (!audiences.includes(clientId)) {
+      throw new Error(`id_token aud does not include client_id ${clientId}`);
+    }
+    if (typeof claims.exp !== 'number' || claims.exp + clockTolerance < now) {
+      throw new Error('id_token has expired');
+    }
+  }
+
   async createOIDCClient(): Promise<BaseClient> {
     const { issuer, clientId, clientSecret, idTokenSignedResponseAlg } = this.getOptions();
-    
+
     let oidc;
     try {
       oidc = await Issuer.discover(issuer);
     } catch (err: any) {
-      this.ctx.logger.info('OIDC Issuer.discover failed. Attempting manual fetch and gzip decompression...', { issuer, error: err.message });
+      this.ctx.logger.info('OIDC Issuer.discover failed. Attempting manual fetch and gzip decompression...', {
+        issuer,
+        error: err.message,
+      });
       try {
-        const res = await fetch(`${issuer.replace(/\/$/, '')}/.well-known/openid-configuration`);
-        const arrayBuffer = await res.arrayBuffer();
-        const uint8Array = new Uint8Array(arrayBuffer);
-        
-        let jsonText = '';
-        if (uint8Array.length >= 2 && uint8Array[0] === 0x1f && uint8Array[1] === 0x8b) {
-          jsonText = zlib.gunzipSync(uint8Array).toString('utf-8');
-        } else {
-          jsonText = Buffer.from(arrayBuffer).toString('utf-8');
-        }
-        const metadata = JSON.parse(jsonText);
+        const metadata = await this.fetchJson(`${issuer.replace(/\/$/, '')}/.well-known/openid-configuration`);
         oidc = new Issuer(metadata);
       } catch (fallbackErr: any) {
         this.ctx.logger.error('OIDC manual fetch fallback also failed', { error: fallbackErr.message });
@@ -107,32 +186,30 @@ export class OIDCAuth extends BaseAuth {
     }
 
     const client = await this.createOIDCClient();
-    
-    let tokens;
-    try {
-      tokens = await client.callback(
-        this.getRedirectUri(),
-        { code: values.code, iss: values.iss },
-        {},
-        { exchangeBody: this.getExchangeBody() }
-      );
-    } catch (err: any) {
-      if (err.message && err.message.includes('id_token not present')) {
-        this.ctx.logger.warn('id_token missing, falling back to oauthCallback', { error: err.message });
-        tokens = await client.oauthCallback(
-          this.getRedirectUri(),
-          { code: values.code, iss: values.iss },
-          {},
-          { exchangeBody: this.getExchangeBody() }
-        );
-      } else {
-        throw err;
-      }
+
+    if (values.iss && values.iss !== client.issuer.metadata.issuer) {
+      throw new Error(`iss mismatch, expected ${client.issuer.metadata.issuer}, got: ${values.iss}`);
+    }
+
+    // grant() is the plain token exchange; client.callback() would also fetch the JWKS through openid-client, which breaks
+    // on Telegram's gzip responses, so the id_token is verified by verifyIdToken() instead.
+    const tokens = await client.grant({
+      ...this.getExchangeBody(),
+      grant_type: 'authorization_code',
+      code: values.code,
+      redirect_uri: this.getRedirectUri(),
+    });
+    if (tokens.id_token) {
+      await this.verifyIdToken(client, tokens.id_token);
     }
 
     // Check if the token response itself contains an error (e.g. invalid_grant)
     if ((tokens as any).error) {
-      throw new Error(`Token exchange failed: ${(tokens as any).error}${(tokens as any).error_description ? ' - ' + (tokens as any).error_description : ''}`);
+      throw new Error(
+        `Token exchange failed: ${(tokens as any).error}${
+          (tokens as any).error_description ? ' - ' + (tokens as any).error_description : ''
+        }`,
+      );
     }
 
     let userInfo;
@@ -141,29 +218,29 @@ export class OIDCAuth extends BaseAuth {
         userInfo = tokens.claims();
       } else {
         try {
-           if (tokens.access_token && tokens.access_token.split('.').length === 3) {
-             const payload = Buffer.from(tokens.access_token.split('.')[1], 'base64').toString('utf-8');
-             userInfo = JSON.parse(payload);
-           } else if (tokens.sub || tokens.id || tokens.email || tokens.username) {
-             // Claims might be returned directly in the token response root!
-             userInfo = { ...tokens };
-           } else {
-             this.ctx.logger.error('No claims found in Telegram token response', { tokens });
-             // Fallback to userinfo even though it might throw, just in case
-             userInfo = await client.userinfo(tokens, {
-               method: userInfoMethod,
-               via: accessTokenVia !== 'query' ? accessTokenVia : 'header',
-               params: accessTokenVia === 'query' ? { access_token: tokens.access_token } : {},
-             });
-           }
+          if (tokens.access_token && tokens.access_token.split('.').length === 3) {
+            const payload = Buffer.from(tokens.access_token.split('.')[1], 'base64').toString('utf-8');
+            userInfo = JSON.parse(payload);
+          } else if (tokens.sub || tokens.id || tokens.email || tokens.username) {
+            // Claims might be returned directly in the token response root!
+            userInfo = { ...tokens };
+          } else {
+            this.ctx.logger.error('No claims found in Telegram token response', { tokens });
+            // Fallback to userinfo even though it might throw, just in case
+            userInfo = await client.userinfo(tokens, {
+              method: userInfoMethod,
+              via: accessTokenVia !== 'query' ? accessTokenVia : 'header',
+              params: accessTokenVia === 'query' ? { access_token: tokens.access_token } : {},
+            });
+          }
         } catch (e: any) {
-           this.ctx.logger.error('Failed to get userinfo for telegram fallback', { error: e.message, tokens });
-           // If we still have some identifying info in tokens, use it
-           if (tokens.sub || tokens.email) {
-             userInfo = { ...tokens };
-           } else {
-             throw new Error('Telegram provider did not return an id_token and userinfo failed: ' + e.message);
-           }
+          this.ctx.logger.error('Failed to get userinfo for telegram fallback', { error: e.message, tokens });
+          // If we still have some identifying info in tokens, use it
+          if (tokens.sub || tokens.email) {
+            userInfo = { ...tokens };
+          } else {
+            throw new Error('Telegram provider did not return an id_token and userinfo failed: ' + e.message);
+          }
         }
       }
     } else {
@@ -188,15 +265,13 @@ export class OIDCAuth extends BaseAuth {
       let hasUpdates = false;
 
       for (const item of fieldMap) {
-        if (mappedUserInfo[item.target] === undefined)
-          continue;
+        if (mappedUserInfo[item.target] === undefined) continue;
 
         const needsUpdate =
           (!item.overwrite && !foundUser.get(item.target)) ||
           (item.overwrite && foundUser.get(item.target) !== mappedUserInfo[item.target]);
 
-        if (!needsUpdate)
-          continue;
+        if (!needsUpdate) continue;
 
         const newValue = mappedUserInfo[item.target];
 
@@ -210,12 +285,15 @@ export class OIDCAuth extends BaseAuth {
           if (conflict && conflict.id !== foundUser.id) {
             this.ctx.logger.warn(
               `OIDC updateOverwrittenFields: skipping field "${item.target}" because value is already owned by user ${conflict.id}`,
-              { field: item.target, value: newValue, foundUserId: foundUser.id, conflictUserId: conflict.id }
+              { field: item.target, value: newValue, foundUserId: foundUser.id, conflictUserId: conflict.id },
             );
             continue;
           }
         } catch (checkErr: any) {
-          this.ctx.logger.warn(`OIDC updateOverwrittenFields: conflict check failed for field "${item.target}", skipping`, { error: checkErr.message });
+          this.ctx.logger.warn(
+            `OIDC updateOverwrittenFields: conflict check failed for field "${item.target}", skipping`,
+            { error: checkErr.message },
+          );
           continue;
         }
 
@@ -223,8 +301,7 @@ export class OIDCAuth extends BaseAuth {
         hasUpdates = true;
       }
 
-      if (hasUpdates)
-        await foundUser.update(updates);
+      if (hasUpdates) await foundUser.update(updates);
     };
 
     const { userBindField = ['email'] } = this.getOptions();
@@ -248,7 +325,7 @@ export class OIDCAuth extends BaseAuth {
         if (bindFieldUser && bindFieldUser.id !== user.id) {
           this.ctx.logger.warn(
             'OIDC: sub is linked to a different user than what bind fields resolve to. Re-linking sub to correct user.',
-            { subUserId: user.id, bindFieldUserId: bindFieldUser.id, bindFields, orConditions }
+            { subUserId: user.id, bindFieldUserId: bindFieldUser.id, bindFields, orConditions },
           );
 
           // Detach the sub from the old (stale) user and re-attach to the correct user.
@@ -270,8 +347,7 @@ export class OIDCAuth extends BaseAuth {
       return user;
     }
 
-    if (orConditions.length > 0)
-      user = await this.userRepository.findOne({ filter: { $or: orConditions } });
+    if (orConditions.length > 0) user = await this.userRepository.findOne({ filter: { $or: orConditions } });
 
     this.ctx.logger.info('OIDC Found User: ', { user: user ? user.id : null, bindFields, orConditions });
 
