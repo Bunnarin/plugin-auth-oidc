@@ -1,6 +1,6 @@
 {
   "name": "@bunnarin/plugin-auth-oidc",
-  "version": "2.0.5",
+  "version": "2.0.9",
   "main": "dist/server/index.js",
   "dependencies": {
     "nanoid": "3.3.4",
@@ -18,6 +18,6 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/bunnarin/plugin-auth-oidc"
+    "url": "https://github.com/bunnarin/plugin-auth-oidc.git"
   }
 }

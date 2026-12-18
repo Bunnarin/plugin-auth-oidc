@@ -1,13 +1,18 @@
-import { Plugin, Gateway, InstallOptions } from '@nocobase/server';
+import { Plugin, Gateway } from '@nocobase/server';
 import { getAuthUrl, redirect } from './actions';
 import { authType } from '../constants';
 import { OIDCAuth } from './oidc-auth';
-import { resolve } from 'path';
+import { resolve, join } from 'path';
 
 export class PluginOIDCServer extends Plugin {
-  afterAdd() { }
-
-  beforeLoad() { }
+  async afterEnable() {
+    const { execSync } = require('child_process');
+    execSync('yarn install', {
+      cwd: join(process.cwd(), 'storage', 'plugins', '@bunnarin', 'plugin-auth-oidc'),
+      stdio: 'pipe',
+      encoding: 'utf8'
+    });
+  }
 
   async load() {
     this.db.addMigrations({
@@ -20,7 +25,7 @@ export class PluginOIDCServer extends Plugin {
       auth: OIDCAuth,
     });
 
-    this.app.resource({
+    this.app.resourceManager.define({
       name: 'oidc',
       actions: {
         getAuthUrl,
@@ -48,14 +53,6 @@ export class PluginOIDCServer extends Plugin {
       }
 
       await next();
-    });
-  }
-
-  async install() {
-    const { execSync } = require('child_process');
-    const result = execSync('yarn install', {
-      stdio: 'pipe',
-      encoding: 'utf8'
     });
   }
 }
